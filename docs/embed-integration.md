@@ -104,7 +104,9 @@ mountLibreWallet(target, {
   webln,                    // WebLN: enable/getInfo/makeInvoice/sendPayment/keysend
   element,                  // the <libre-wallet> element
   state(), onState(cb),     // roaming view state (running / blocked / moved-away / …)
+  getTransactions(), onTransaction(cb), // read-only payment log for your own feed
   dispose(),                // clean handoff: stop node → final Drive flush → release lease
+                            //   → Promise<DisposeResult> (never rejects) — see "Signing out"
 }
 ```
 
@@ -165,6 +167,48 @@ clickable. It does not escape:
 
 Rule of thumb: if a spend can be in flight, the widget must stay in the box tree. Clipping is the
 only hiding mechanism that satisfies that by construction.
+
+## Signing out (and wiping local data)
+
+`dispose()` reports whether Google Drive ended up holding this site's newest wallet state. **Branch
+on `saved` before you delete anything:**
+
+```ts
+import type { DisposeResult } from "@libre/wallet-embed";
+
+const r: DisposeResult = await handle.dispose(); // never rejects; idempotent
+if (r.saved) {
+  // Drive holds the latest state (or no wallet lived here) — safe to wipe this site's local copy.
+} else {
+  // Do NOT wipe. This site holds the newest channel state; deleting it can force-close the
+  // channel. Tell the user, keep the data, and let them reconnect here to retry the save.
+  console.warn("Libre wallet not saved:", r.reason, r.error);
+}
+```
+
+```ts
+interface DisposeResult {
+  saved: boolean;                // the ONE field to branch on
+  reason: "saved" | "no-local-wallet" | "save-failed" | "backup-behind" | "no-backup" | "drive-unreachable";
+  localStateVersion: number;     // this site's local state_version after the node stopped (0 = none)
+  backupStateVersion: number | null; // what the Drive backup provably holds (null = unknown/absent)
+  released: boolean;             // lease recorded `released`: the next device takes over without a halt
+  error?: string;                // the underlying error, when it caused saved: false
+}
+```
+
+| `reason` | `saved` | Meaning |
+|---|---|---|
+| `saved` | true | The final upload landed, or the existing backup already covers the local state. |
+| `no-local-wallet` | true | No wallet lives on this site — nothing to lose. |
+| `save-failed` | false | The node ran here and the final upload failed; the backup does not cover the local state. |
+| `backup-behind` | false | The node did not run here (blocked/halted/paused) and the backup is older than the local state. |
+| `no-backup` | false | A local wallet exists, but Drive holds no backup this seed can open (or Drive is not connected). |
+| `drive-unreachable` | false | Reading the backup to prove it failed. |
+
+The widget's own **Disconnect** button runs the same shutdown. Its result arrives through `onState`
+as `{ view: "stopped", save: DisposeResult }`, and the card warns the user when `save.saved` is
+false. A later `handle.dispose()` resolves that same result.
 
 ## The roaming rule (what your users will see)
 

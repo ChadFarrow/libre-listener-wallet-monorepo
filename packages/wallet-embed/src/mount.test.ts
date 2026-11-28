@@ -31,7 +31,10 @@ describe("mountLibreWallet", () => {
     (shadow.querySelector(".overlay button.secondary") as HTMLButtonElement).click();
     await expect(spend).rejects.toThrow(/rejected/i);
 
-    await handle.dispose();
+    // Nothing ran and no wallet lives on this origin → nothing to lose: saved, and safe to wipe.
+    const result = await handle.dispose();
+    expect(result).toMatchObject({ saved: true, reason: "no-local-wallet", localStateVersion: 0 });
+    expect(await handle.dispose()).toBe(result); // idempotent
     expect(host.querySelector("libre-wallet")).toBeNull();
   });
 

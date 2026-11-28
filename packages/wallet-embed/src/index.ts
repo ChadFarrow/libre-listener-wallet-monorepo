@@ -17,6 +17,7 @@ import {
   connect as driveConnect,
   isConnected as driveIsConnected,
   isDriveConfiguredPersisted,
+  type DisposeResult,
   type RoamingViewState,
 } from "@libre/wallet-core";
 import { ELEMENT_TAG, LibreWalletElement, registerLibreWallet } from "./element";
@@ -30,7 +31,7 @@ export { registerLibreWallet, ELEMENT_TAG } from "./element";
 export { createWeblnProvider, installWebln } from "./provider";
 export type { LibreWeblnProvider, ApprovalRequest, ApprovalDecision } from "./provider";
 export type { TxView } from "./transactions";
-export type { RoamingViewState } from "@libre/wallet-core";
+export type { RoamingViewState, DisposeResult, DisposeReason } from "@libre/wallet-core";
 
 const DEFAULT_WALLET_APP_URL = "https://libre-wallet-pwa.pages.dev";
 const BALANCE_POLL_MS = 10_000;
@@ -74,7 +75,14 @@ export interface MountHandle {
    * getTransactions), so a host feed updates live without polling. Returns an unsubscribe fn.
    */
   onTransaction(cb: (tx: TxView) => void): () => void;
-  dispose(): Promise<void>;
+  /**
+   * Shut down cleanly: stop the node, upload the final backup, release the lease, remove the
+   * widget. Resolves with the Drive save result and never rejects. A host that signs the user out
+   * and wipes local data MUST check `saved` first: `saved: false` means this site holds the newest
+   * wallet state, and wiping it loses channel state (force-close). Idempotent: a second call (or
+   * the widget's own Disconnect button before it) resolves the same result.
+   */
+  dispose(): Promise<DisposeResult>;
 }
 
 function isStandaloneDisplay(): boolean {
@@ -285,13 +293,14 @@ export function mountLibreWallet(target: HTMLElement | string, opts: MountOption
       window.removeEventListener("pagehide", onPageHide);
       document.removeEventListener("visibilitychange", onHidden);
       if (balanceTimer !== undefined) clearInterval(balanceTimer);
-      await embed.session.dispose();
+      const result = await embed.session.dispose();
       element.remove();
       // Leave no dead provider behind: a host that kept using window.webln after dispose would be
       // calling into a torn-down session. Only remove what we installed.
       if (installedWebln && (window as Window & { webln?: unknown }).webln === provider) {
         delete (window as Window & { webln?: unknown }).webln;
       }
+      return result;
     },
   };
 }

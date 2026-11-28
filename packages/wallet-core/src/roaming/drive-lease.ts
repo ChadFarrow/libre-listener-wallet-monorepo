@@ -254,11 +254,14 @@ export class RoamingLease {
    *  the lease `live` at our TRUE final version so the successor halts and asks the user to reopen
    *  this origin. Omitting the versions asserts nothing is pending (dispose() flushes first).
    *  Best-effort. */
-  async release(opts: { localStateVersion?: number; flushedVersion?: number } = {}): Promise<void> {
+  /** Resolves true ONLY when a `released` record was written (a clean, proven handoff); false when
+   *  the lease isn't ours, the release was unclean (written `live` at our true version), or Drive
+   *  refused the write. Never throws. */
+  async release(opts: { localStateVersion?: number; flushedVersion?: number } = {}): Promise<boolean> {
     this.stopHeartbeat();
     try {
       const record = await this.store.read();
-      if (!record || record.owner !== this.opts.ownerToken) return;
+      if (!record || record.owner !== this.opts.ownerToken) return false;
       const local = opts.localStateVersion ?? (await this.opts.getStateVersion());
       const clean = (opts.flushedVersion ?? local) >= local;
       await this.store.write({
@@ -268,8 +271,10 @@ export class RoamingLease {
         phase: clean ? "released" : "live",
         heartbeatStateVersion: local,
       });
+      return clean;
     } catch {
       /* best-effort — an unreleased lease simply expires after leaseMs */
+      return false;
     }
   }
 

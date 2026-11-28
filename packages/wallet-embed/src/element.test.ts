@@ -83,6 +83,27 @@ describe("<libre-wallet> views", () => {
     expect(onDisconnect).toHaveBeenCalledOnce();
   });
 
+  it("stopped after a FAILED save warns that Drive does not hold the latest state", () => {
+    const el = mountEl();
+    el.renderState({
+      view: "stopped",
+      save: { saved: false, reason: "save-failed", localStateVersion: 47, backupStateVersion: 42, released: false, error: "503" },
+    });
+    expect(bodyText(el)).toContain("did NOT reach Google Drive");
+    expect(sr(el).querySelector(".msg.warn")).not.toBeNull();
+    expect(sr(el).querySelector("button.primary")!.textContent).toBe("Connect Libre Wallet");
+  });
+
+  it("stopped after a successful save shows the plain disconnected copy", () => {
+    const el = mountEl();
+    el.renderState({
+      view: "stopped",
+      save: { saved: true, reason: "saved", localStateVersion: 5, backupStateVersion: 5, released: true },
+    });
+    expect(bodyText(el)).toContain("Wallet disconnected from this site.");
+    expect(bodyText(el)).not.toContain("did NOT reach");
+  });
+
   it("halted view surfaces the message text and a retry", () => {
     const onRetry = vi.fn();
     const el = mountEl({ onRetry });

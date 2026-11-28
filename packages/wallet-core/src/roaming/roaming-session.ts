@@ -41,7 +41,44 @@ export type RoamingViewState =
       override?: { staleOrigin: string };
     }
   | { view: "paused"; reason: "drive-unreachable" }
-  | { view: "stopped" };
+  /** `save` is present only after dispose(): the Drive save result of that shutdown. */
+  | { view: "stopped"; save?: DisposeResult };
+
+/**
+ * Why dispose() ended where it did.
+ *  - "saved": the Drive backup holds this origin's latest state (flushed now, or already current).
+ *  - "no-local-wallet": this origin holds no wallet, so there is nothing to lose.
+ *  - "save-failed": the node ran here and the final upload failed; the backup does not cover the
+ *    local state (or could not be read to prove it does).
+ *  - "backup-behind": the node did not run here (blocked / halted / paused / …) and the backup is
+ *    OLDER than the local state.
+ *  - "no-backup": a local wallet exists but Drive holds no backup this seed can open (or Drive is
+ *    not connected).
+ *  - "drive-unreachable": reading the backup to prove it failed.
+ */
+export type DisposeReason = "saved" | "no-local-wallet" | "save-failed" | "backup-behind" | "no-backup" | "drive-unreachable";
+
+/** What dispose() achieved. A host must NOT delete the local wallet data unless `saved` is true:
+ *  when it is false, this origin's copy is the newest state of the channel, and losing it means a
+ *  force-close (or worse, a stale restore elsewhere). */
+export interface DisposeResult {
+  /** True ONLY when Drive provably holds this origin's latest wallet state, or there is no wallet
+   *  here at all. The one field a host should branch on. */
+  saved: boolean;
+  reason: DisposeReason;
+  /** state_version of this origin's local copy after the node stopped (0 = no wallet). */
+  localStateVersion: number;
+  /** state_version the Drive backup provably holds; null when it is unknown / absent. */
+  backupStateVersion: number | null;
+  /** The lease was recorded `released` — the next origin may take over without a halt. */
+  released: boolean;
+  /** The underlying error message, when one caused `saved: false`. */
+  error?: string;
+}
+
+function errorMessage(e: unknown): string {
+  return (e as Error)?.message || String(e);
+}
 
 export interface RoamingPorts {
   /** Local wallet-DB inspection for this network (node may be stopped). */
@@ -81,6 +118,7 @@ export class RoamingSession {
   private readonly takeoverWaitMs: number;
   private readonly takeoverPollMs: number;
   private disposed = false;
+  private disposeResult: Promise<DisposeResult> | null = null;
 
   constructor(
     private readonly lease: RoamingLease,
@@ -384,25 +422,84 @@ export class RoamingSession {
     this.set({ view: "paused", reason: "drive-unreachable" });
   }
 
-  /** Clean shutdown (widget dispose / page close): stop, final flush, release the lease.
-   *  The release is told exactly how far the flush got, so a failed upload leaves an honest `live`
-   *  lease rather than a `released` one promising a backup that isn't there. */
-  async dispose(): Promise<void> {
+  /**
+   * Clean shutdown (widget dispose / sign-out / page close): stop, final flush, release the lease,
+   * and REPORT whether Drive ends up holding this origin's latest state. Never throws.
+   *
+   * The release is told exactly what is proven, so a failed upload leaves an honest `live` lease
+   * rather than a `released` one promising a backup that isn't there. When the node did not run
+   * here (or the final upload failed), the backup is downloaded and verified with the local seed
+   * instead of being assumed current. Idempotent: a second call returns the first call's result.
+   */
+  dispose(): Promise<DisposeResult> {
+    this.disposeResult ??= this.runDispose();
+    return this.disposeResult;
+  }
+
+  private async runDispose(): Promise<DisposeResult> {
     this.disposed = true;
     this.lease.stopHeartbeat();
     const wasRunning = this.state.view === "running";
-    try {
-      let proof: { localStateVersion?: number; flushedVersion?: number } = {};
-      if (wasRunning) {
+    let error: string | undefined;
+    let flushed: number | null = null;
+    if (wasRunning) {
+      try {
         await this.ports.stopNode();
-        const flushedVersion = await this.ports.flushBackup();
-        proof = { localStateVersion: (await this.ports.readLocal()).stateVersion, flushedVersion };
+      } catch (e) {
+        error = errorMessage(e);
       }
-      await this.lease.release(proof);
-    } catch {
-      /* best-effort — an unreleased lease expires on its own */
+      try {
+        flushed = await this.ports.flushBackup();
+      } catch (e) {
+        error = errorMessage(e);
+      }
     }
-    this.set({ view: "stopped" });
+    let local: { seedPresent: boolean; stateVersion: number; seedHex: string | null } | null = null;
+    try {
+      local = await this.ports.readLocal();
+    } catch (e) {
+      error ??= errorMessage(e);
+    }
+    // What the backup PROVABLY holds: the version we just flushed, else a verified download.
+    let backupVersion: number | null = flushed;
+    let backupProblem: "no-backup" | "drive-unreachable" | null = null;
+    if (backupVersion === null && local?.seedPresent && local.seedHex) {
+      try {
+        const envelope = await this.ports.fetchBackup();
+        const v = envelope ? await this.ports.verifyEnvelope(envelope, local.seedHex) : null;
+        if (v?.ok && typeof v.stateVersion === "number") backupVersion = v.stateVersion;
+        else backupProblem = "no-backup";
+      } catch (e) {
+        backupProblem = "drive-unreachable";
+        error ??= errorMessage(e);
+      }
+    }
+    const localVersion = local?.stateVersion ?? 0;
+    const noLocalWallet = local !== null && !local.seedPresent;
+    const saved = noLocalWallet || (local !== null && backupVersion !== null && backupVersion >= localVersion);
+    let released = false;
+    if (local !== null) {
+      // An unknown backup version proves nothing: -1 makes the release honest (`live`).
+      released = await this.lease.release({
+        localStateVersion: localVersion,
+        flushedVersion: saved ? localVersion : (backupVersion ?? -1),
+      });
+    }
+    let reason: DisposeReason;
+    if (noLocalWallet) reason = "no-local-wallet";
+    else if (saved) reason = "saved";
+    else if (local === null || (wasRunning && flushed === null)) reason = "save-failed";
+    else reason = backupProblem ?? "backup-behind";
+    const result: DisposeResult = {
+      saved,
+      reason,
+      localStateVersion: localVersion,
+      backupStateVersion: backupVersion,
+      released,
+      ...(!saved && error ? { error } : {}),
+    };
+    this.set({ view: "stopped", save: result });
+    return result;
   }
 
   private leaseFailureState(e: unknown): RoamingViewState {

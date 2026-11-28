@@ -77,6 +77,12 @@ export async function startNostrTestRelay(): Promise<NostrTestRelay> {
   return {
     url: `ws://127.0.0.1:${port}`,
     events,
-    close: () => new Promise<void>((resolve) => wss.close(() => resolve())),
+    // wss.close() stops new connections but waits for every open socket to end — and the wallet's
+    // NWC relay subscription never ends on its own, so teardown timed out (on master too). End them.
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const c of wss.clients) c.terminate();
+        wss.close(() => resolve());
+      }),
   };
 }

@@ -100,6 +100,7 @@ mountLibreWallet(target, {
   appName?,                 // shown in the lease ("active on …") + approval copy
   installWebln?,            // default false; polite install — never clobbers an existing provider
   walletAppUrl?,            // "set up a wallet first" target; defaults to the live wallet PWA
+  approvalMode?,            // "prompt" (default) | "reject" — see "Unattended hosts"
 }) → {
   webln,                    // WebLN: enable/getInfo/makeInvoice/sendPayment/keysend
   element,                  // the <libre-wallet> element
@@ -107,6 +108,7 @@ mountLibreWallet(target, {
   getTransactions(), onTransaction(cb), // read-only payment log for your own feed
   dispose(),                // clean handoff: stop node → final Drive flush → release lease
                             //   → Promise<DisposeResult> (never rejects) — see "Signing out"
+  setApprovalMode(mode), getApprovalMode(), // switch "prompt" ⇄ "reject" at runtime
 }
 ```
 
@@ -167,6 +169,46 @@ clickable. It does not escape:
 
 Rule of thumb: if a spend can be in flight, the widget must stay in the box tree. Clipping is the
 only hiding mechanism that satisfies that by construction.
+
+## Unattended hosts: fail, do not ask
+
+By default a spend that needs the user's approval opens the approval sheet and **waits for a
+click**: a site that is not connected yet (first `enable()` / first payment), or a payment that
+would exceed today's spending limit. With nobody at the screen (autoplay streaming sats, a kiosk)
+that payment never settles. Set `approvalMode: "reject"` (or call `setApprovalMode("reject")`) and
+those spends reject **at once** instead, with no sheet:
+
+```ts
+import { isApprovalRequiredError, APPROVAL_REQUIRED, type ApprovalMode } from "@libre/wallet-embed";
+
+const handle = mountLibreWallet(el, { googleClientId, wasmUrl, approvalMode: "reject" });
+
+try {
+  await handle.webln.keysend({ destination, amount, customRecords });
+} catch (e) {
+  if (isApprovalRequiredError(e)) {
+    // e.code === "APPROVAL_REQUIRED"; no funds moved and no cap was charged.
+    // e.reason === "enable"    → this site is not connected yet: ask the user to connect.
+    // e.reason === "raise-cap" → e.amountSats would exceed today's limit e.limitSats.
+    // Pause the stream, show your own "tap to continue", then:
+    handle.setApprovalMode("prompt"); // the next spend opens the sheet for the user
+  }
+}
+```
+
+| | `"prompt"` (default) | `"reject"` |
+|---|---|---|
+| Site connected, payment within today's limit | pays | pays — identical |
+| Site not connected yet | opens the "Connect to …?" sheet, waits | rejects `APPROVAL_REQUIRED`, `reason: "enable"` |
+| Payment over today's limit | opens the "Daily limit reached" sheet, waits | rejects `APPROVAL_REQUIRED`, `reason: "raise-cap"`, `amountSats`, `limitSats` |
+| Wallet not running on this site | rejects (no code), as today | same |
+
+`ApprovalRequiredError` extends the WebLN error class, and the code is also in `.message`
+(`… [APPROVAL_REQUIRED]`), so `isApprovalRequiredError()` still matches an error that was
+serialized or re-wrapped (e.g. by Bitcoin Connect). The mode is read at each approval point, so
+switching takes effect on the next spend; a sheet that is already open stays open until the user
+answers it. The script-tag build exposes `isApprovalRequiredError` and `APPROVAL_REQUIRED` next to
+`mountLibreWallet`.
 
 ## Signing out (and wiping local data)
 

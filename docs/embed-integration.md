@@ -100,11 +100,15 @@ mountLibreWallet(target, {
   appName?,                 // shown in the lease ("active on …") + approval copy
   installWebln?,            // default false; polite install — never clobbers an existing provider
   walletAppUrl?,            // "set up a wallet first" target; defaults to the live wallet PWA
+  approvalMode?,            // "prompt" (default) | "reject" — see "Unattended hosts"
 }) → {
   webln,                    // WebLN: enable/getInfo/makeInvoice/sendPayment/keysend
   element,                  // the <libre-wallet> element
   state(), onState(cb),     // roaming view state (running / blocked / moved-away / …)
+  getTransactions(), onTransaction(cb), // read-only payment log for your own feed
   dispose(),                // clean handoff: stop node → final Drive flush → release lease
+                            //   → Promise<DisposeResult> (never rejects) — see "Signing out"
+  setApprovalMode(mode), getApprovalMode(), // switch "prompt" ⇄ "reject" at runtime
 }
 ```
 
@@ -165,6 +169,88 @@ clickable. It does not escape:
 
 Rule of thumb: if a spend can be in flight, the widget must stay in the box tree. Clipping is the
 only hiding mechanism that satisfies that by construction.
+
+## Unattended hosts: fail, do not ask
+
+By default a spend that needs the user's approval opens the approval sheet and **waits for a
+click**: a site that is not connected yet (first `enable()` / first payment), or a payment that
+would exceed today's spending limit. With nobody at the screen (autoplay streaming sats, a kiosk)
+that payment never settles. Set `approvalMode: "reject"` (or call `setApprovalMode("reject")`) and
+those spends reject **at once** instead, with no sheet:
+
+```ts
+import { isApprovalRequiredError, APPROVAL_REQUIRED, type ApprovalMode } from "@libre/wallet-embed";
+
+const handle = mountLibreWallet(el, { googleClientId, wasmUrl, approvalMode: "reject" });
+
+try {
+  await handle.webln.keysend({ destination, amount, customRecords });
+} catch (e) {
+  if (isApprovalRequiredError(e)) {
+    // e.code === "APPROVAL_REQUIRED"; no funds moved and no cap was charged.
+    // e.reason === "enable"    → this site is not connected yet: ask the user to connect.
+    // e.reason === "raise-cap" → e.amountSats would exceed today's limit e.limitSats.
+    // Pause the stream, show your own "tap to continue", then:
+    handle.setApprovalMode("prompt"); // the next spend opens the sheet for the user
+  }
+}
+```
+
+| | `"prompt"` (default) | `"reject"` |
+|---|---|---|
+| Site connected, payment within today's limit | pays | pays — identical |
+| Site not connected yet | opens the "Connect to …?" sheet, waits | rejects `APPROVAL_REQUIRED`, `reason: "enable"` |
+| Payment over today's limit | opens the "Daily limit reached" sheet, waits | rejects `APPROVAL_REQUIRED`, `reason: "raise-cap"`, `amountSats`, `limitSats` |
+| Wallet not running on this site | rejects (no code), as today | same |
+
+`ApprovalRequiredError` extends the WebLN error class, and the code is also in `.message`
+(`… [APPROVAL_REQUIRED]`), so `isApprovalRequiredError()` still matches an error that was
+serialized or re-wrapped (e.g. by Bitcoin Connect). The mode is read at each approval point, so
+switching takes effect on the next spend; a sheet that is already open stays open until the user
+answers it. The script-tag build exposes `isApprovalRequiredError` and `APPROVAL_REQUIRED` next to
+`mountLibreWallet`.
+
+## Signing out (and wiping local data)
+
+`dispose()` reports whether Google Drive ended up holding this site's newest wallet state. **Branch
+on `saved` before you delete anything:**
+
+```ts
+import type { DisposeResult } from "@libre/wallet-embed";
+
+const r: DisposeResult = await handle.dispose(); // never rejects; idempotent
+if (r.saved) {
+  // Drive holds the latest state (or no wallet lived here) — safe to wipe this site's local copy.
+} else {
+  // Do NOT wipe. This site holds the newest channel state; deleting it can force-close the
+  // channel. Tell the user, keep the data, and let them reconnect here to retry the save.
+  console.warn("Libre wallet not saved:", r.reason, r.error);
+}
+```
+
+```ts
+interface DisposeResult {
+  saved: boolean;                // the ONE field to branch on
+  reason: "saved" | "no-local-wallet" | "save-failed" | "backup-behind" | "no-backup" | "drive-unreachable";
+  localStateVersion: number;     // this site's local state_version after the node stopped (0 = none)
+  backupStateVersion: number | null; // what the Drive backup provably holds (null = unknown/absent)
+  released: boolean;             // lease recorded `released`: the next device takes over without a halt
+  error?: string;                // the underlying error, when it caused saved: false
+}
+```
+
+| `reason` | `saved` | Meaning |
+|---|---|---|
+| `saved` | true | The final upload landed, or the existing backup already covers the local state. |
+| `no-local-wallet` | true | No wallet lives on this site — nothing to lose. |
+| `save-failed` | false | The node ran here and the final upload failed; the backup does not cover the local state. |
+| `backup-behind` | false | The node did not run here (blocked/halted/paused) and the backup is older than the local state. |
+| `no-backup` | false | A local wallet exists, but Drive holds no backup this seed can open (or Drive is not connected). |
+| `drive-unreachable` | false | Reading the backup to prove it failed. |
+
+The widget's own **Disconnect** button runs the same shutdown. Its result arrives through `onState`
+as `{ view: "stopped", save: DisposeResult }`, and the card warns the user when `save.saved` is
+false. A later `handle.dispose()` resolves that same result.
 
 ## The roaming rule (what your users will see)
 

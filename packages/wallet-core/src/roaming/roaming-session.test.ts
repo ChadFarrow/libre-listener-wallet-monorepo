@@ -372,11 +372,119 @@ describe("RoamingSession.dispose", () => {
     wallet.stateVersion = 43;
     const { session } = makeSession({ drive, wallet, origin: "https://a.example", token: "tok-a" });
     expect((await session.boot()).view).toBe("running");
-    await session.dispose();
+    const r = await session.dispose();
     expect(wallet.stopCalls).toBe(1);
     expect(drive.backup).toBe("envelope:43");
     expect(drive.lease?.phase).toBe("released");
-    expect(session.current().view).toBe("stopped");
+    expect(r).toEqual({ saved: true, reason: "saved", localStateVersion: 43, backupStateVersion: 43, released: true });
+    expect(session.current()).toEqual({ view: "stopped", save: r });
+  });
+
+  // A host signs the user out by calling dispose() and then wiping the local wallet. That wipe is
+  // only safe when Drive provably holds the newest state — so a failed save must be REPORTED,
+  // never swallowed into a cheerful "stopped".
+  it("a failed final upload reports saved:false and leaves an honest live lease", async () => {
+    const drive = new FakeDrive();
+    drive.backup = "envelope:42";
+    const wallet = new FakeWallet();
+    wallet.seedHex = "seed-hex";
+    wallet.stateVersion = 42;
+    const { session, ports } = makeSession({ drive, wallet, origin: "https://a.example", token: "tok-a" });
+    expect((await session.boot()).view).toBe("running");
+    wallet.stateVersion = 47; // payments after the last auto-sync
+    ports.flushBackup = async () => {
+      throw new Error("Drive upload failed: 503");
+    };
+    const r = await session.dispose();
+    expect(r.saved).toBe(false);
+    expect(r.reason).toBe("save-failed");
+    expect(r.localStateVersion).toBe(47);
+    expect(r.backupStateVersion).toBe(42); // verified fallback: what Drive really holds
+    expect(r.released).toBe(false);
+    expect(r.error).toBe("Drive upload failed: 503");
+    expect(drive.lease?.phase).toBe("live"); // never a `released` that promises a missing backup
+    expect(drive.lease?.heartbeatStateVersion).toBe(47);
+    expect(session.current()).toEqual({ view: "stopped", save: r });
+  });
+
+  it("a failed upload is still saved:true when the backup already covers the local state", async () => {
+    const drive = new FakeDrive();
+    drive.backup = "envelope:42";
+    const wallet = new FakeWallet();
+    wallet.seedHex = "seed-hex";
+    wallet.stateVersion = 42;
+    const { session, ports } = makeSession({ drive, wallet, origin: "https://a.example", token: "tok-a" });
+    expect((await session.boot()).view).toBe("running");
+    ports.flushBackup = async () => {
+      throw new Error("Drive upload failed: 503");
+    };
+    const r = await session.dispose();
+    expect(r).toMatchObject({ saved: true, reason: "saved", localStateVersion: 42, backupStateVersion: 42, released: true });
+    expect(r.error).toBeUndefined();
+  });
+
+  it("not running here and the backup is behind → saved:false (backup-behind), lease not released", async () => {
+    const drive = new FakeDrive();
+    drive.backup = "envelope:40";
+    const wallet = new FakeWallet();
+    wallet.seedHex = "seed-hex";
+    wallet.stateVersion = 45;
+    const { session, lease } = makeSession({ drive, wallet, origin: "https://a.example", token: "tok-a" });
+    // We hold the lease but the node is not running (e.g. self-fenced after a Drive outage).
+    drive.lease = liveLease({ owner: "tok-a", heartbeatStateVersion: 45 });
+    void lease;
+    const r = await session.dispose();
+    expect(wallet.stopCalls).toBe(0);
+    expect(wallet.flushCalls).toBe(0);
+    expect(r).toMatchObject({ saved: false, reason: "backup-behind", localStateVersion: 45, backupStateVersion: 40, released: false });
+    expect(drive.lease?.phase).toBe("live");
+  });
+
+  it("no wallet on this origin → saved:true (nothing to lose)", async () => {
+    const drive = new FakeDrive();
+    const wallet = new FakeWallet();
+    const { session } = makeSession({ drive, wallet, origin: "https://a.example", token: "tok-a" });
+    const r = await session.dispose();
+    expect(r).toMatchObject({ saved: true, reason: "no-local-wallet", localStateVersion: 0 });
+  });
+
+  it("a local wallet with no backup on Drive → saved:false (no-backup)", async () => {
+    const drive = new FakeDrive();
+    const wallet = new FakeWallet();
+    wallet.seedHex = "seed-hex";
+    wallet.stateVersion = 3;
+    const { session } = makeSession({ drive, wallet, origin: "https://a.example", token: "tok-a" });
+    const r = await session.dispose();
+    expect(r).toMatchObject({ saved: false, reason: "no-backup", backupStateVersion: null });
+  });
+
+  it("Drive unreachable while proving the backup → saved:false (drive-unreachable)", async () => {
+    const drive = new FakeDrive();
+    drive.backup = "envelope:9";
+    const wallet = new FakeWallet();
+    wallet.seedHex = "seed-hex";
+    wallet.stateVersion = 9;
+    const { session, ports } = makeSession({ drive, wallet, origin: "https://a.example", token: "tok-a" });
+    ports.fetchBackup = async () => {
+      throw new Error("network down");
+    };
+    const r = await session.dispose();
+    expect(r).toMatchObject({ saved: false, reason: "drive-unreachable", error: "network down" });
+  });
+
+  it("is idempotent: a second dispose() returns the first result without stopping again", async () => {
+    const drive = new FakeDrive();
+    drive.backup = "envelope:5";
+    const wallet = new FakeWallet();
+    wallet.seedHex = "seed-hex";
+    wallet.stateVersion = 5;
+    const { session } = makeSession({ drive, wallet, origin: "https://a.example", token: "tok-a" });
+    expect((await session.boot()).view).toBe("running");
+    const [r1, r2] = await Promise.all([session.dispose(), session.dispose()]);
+    expect(r2).toBe(r1);
+    expect(await session.dispose()).toBe(r1);
+    expect(wallet.stopCalls).toBe(1);
+    expect(wallet.flushCalls).toBe(1);
   });
 });
 

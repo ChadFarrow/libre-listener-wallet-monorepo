@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import { describe, it, expect } from "vitest";
-import { mountLibreWallet } from "./index";
+import { mountLibreWallet, isApprovalRequiredError, APPROVAL_REQUIRED } from "./index";
 
 describe("mountLibreWallet", () => {
   it("validates required options up front", () => {
@@ -31,7 +31,10 @@ describe("mountLibreWallet", () => {
     (shadow.querySelector(".overlay button.secondary") as HTMLButtonElement).click();
     await expect(spend).rejects.toThrow(/rejected/i);
 
-    await handle.dispose();
+    // Nothing ran and no wallet lives on this origin → nothing to lose: saved, and safe to wipe.
+    const result = await handle.dispose();
+    expect(result).toMatchObject({ saved: true, reason: "no-local-wallet", localStateVersion: 0 });
+    expect(await handle.dispose()).toBe(result); // idempotent
     expect(host.querySelector("libre-wallet")).toBeNull();
   });
 
@@ -70,5 +73,38 @@ describe("mountLibreWallet", () => {
     await h.dispose();
     expect((window as { webln?: unknown }).webln).toBe(incumbent);
     delete (window as { webln?: unknown }).webln;
+  });
+
+  it('approvalMode "reject": a spend that needs approval rejects at once and opens no sheet', async () => {
+    expect(() =>
+      mountLibreWallet(document.body, { googleClientId: "cid", wasmUrl: "/x.wasm", approvalMode: "never" as never }),
+    ).toThrow(/approvalMode/);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const handle = mountLibreWallet(host, {
+      googleClientId: "cid.apps.googleusercontent.com",
+      wasmUrl: "/liblightningjs.wasm",
+      network: "regtest",
+      approvalMode: "reject",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(handle.getApprovalMode()).toBe("reject");
+    const shadow = (handle.element as HTMLElement & { shadowRoot: ShadowRoot }).shadowRoot;
+    const dialog = shadow.querySelector("dialog.overlay") as HTMLDialogElement;
+
+    const err = await handle.webln.keysend({ destination: "02" + "ab".repeat(32), amount: 1 }).catch((e) => e);
+    expect(isApprovalRequiredError(err)).toBe(true);
+    expect(err.code).toBe(APPROVAL_REQUIRED);
+    expect(dialog.open).toBe(false); // nothing for an absent user to (not) click
+
+    expect(() => handle.setApprovalMode("maybe" as never)).toThrow(TypeError);
+    handle.setApprovalMode("prompt");
+    expect(handle.getApprovalMode()).toBe("prompt");
+    const spend = handle.webln.keysend({ destination: "02" + "ab".repeat(32), amount: 1 });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(dialog.open).toBe(true); // back to the default: the sheet asks
+    (shadow.querySelector(".overlay button.secondary") as HTMLButtonElement).click();
+    await expect(spend).rejects.toThrow(/rejected/i);
+    await handle.dispose();
   });
 });

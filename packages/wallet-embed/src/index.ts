@@ -17,20 +17,21 @@ import {
   connect as driveConnect,
   isConnected as driveIsConnected,
   isDriveConfiguredPersisted,
+  type DisposeResult,
   type RoamingViewState,
 } from "@libre/wallet-core";
 import { ELEMENT_TAG, LibreWalletElement, registerLibreWallet } from "./element";
 import { localStorageKV } from "./kv-localstorage";
-import { createWeblnProvider, installWebln, type LibreWeblnProvider } from "./provider";
+import { createWeblnProvider, installWebln, isApprovalMode, type ApprovalMode, type LibreWeblnProvider } from "./provider";
 import { controllerRpc } from "./rpc-adapter";
 import { createEmbedSession } from "./session-wiring";
 import { makeTransactionFeed, toTxViews, type TxView } from "./transactions";
 
 export { registerLibreWallet, ELEMENT_TAG } from "./element";
-export { createWeblnProvider, installWebln } from "./provider";
-export type { LibreWeblnProvider, ApprovalRequest, ApprovalDecision } from "./provider";
+export { createWeblnProvider, installWebln, ApprovalRequiredError, APPROVAL_REQUIRED, isApprovalRequiredError } from "./provider";
+export type { LibreWeblnProvider, ApprovalRequest, ApprovalDecision, ApprovalMode } from "./provider";
 export type { TxView } from "./transactions";
-export type { RoamingViewState } from "@libre/wallet-core";
+export type { RoamingViewState, DisposeResult, DisposeReason } from "@libre/wallet-core";
 
 const DEFAULT_WALLET_APP_URL = "https://libre-wallet-pwa.pages.dev";
 const BALANCE_POLL_MS = 10_000;
@@ -48,6 +49,13 @@ export interface MountOptions {
   installWebln?: boolean;
   /** Where "Set up your wallet first" sends new users. Defaults to the live wallet PWA. */
   walletAppUrl?: string;
+  /**
+   * "prompt" (default): a spend that needs approval (site not connected yet, or over today's limit)
+   * opens the approval sheet and waits. "reject": it rejects at once with ApprovalRequiredError
+   * (code APPROVAL_REQUIRED) and opens nothing — for an unattended host. Change it later with
+   * MountHandle.setApprovalMode().
+   */
+  approvalMode?: ApprovalMode;
 }
 
 export interface MountHandle {
@@ -74,7 +82,19 @@ export interface MountHandle {
    * getTransactions), so a host feed updates live without polling. Returns an unsubscribe fn.
    */
   onTransaction(cb: (tx: TxView) => void): () => void;
-  dispose(): Promise<void>;
+  /**
+   * Shut down cleanly: stop the node, upload the final backup, release the lease, remove the
+   * widget. Resolves with the Drive save result and never rejects. A host that signs the user out
+   * and wipes local data MUST check `saved` first: `saved: false` means this site holds the newest
+   * wallet state, and wiping it loses channel state (force-close). Idempotent: a second call (or
+   * the widget's own Disconnect button before it) resolves the same result.
+   */
+  dispose(): Promise<DisposeResult>;
+  /** Switch the approval mode at runtime (e.g. "reject" while autoplay streams with nobody
+   *  watching, back to "prompt" when the user returns). Throws TypeError on any other value. A
+   *  sheet already open stays open until the user answers it. */
+  setApprovalMode(mode: ApprovalMode): void;
+  getApprovalMode(): ApprovalMode;
 }
 
 function isStandaloneDisplay(): boolean {
@@ -94,6 +114,10 @@ export function mountLibreWallet(target: HTMLElement | string, opts: MountOption
   }
   if (!opts.googleClientId) throw new Error("mountLibreWallet: googleClientId is required");
   if (!opts.wasmUrl) throw new Error("mountLibreWallet: wasmUrl is required");
+  if (opts.approvalMode !== undefined && !isApprovalMode(opts.approvalMode)) {
+    throw new TypeError(`mountLibreWallet: approvalMode must be "prompt" or "reject", got ${String(opts.approvalMode)}`);
+  }
+  let approvalMode: ApprovalMode = opts.approvalMode ?? "prompt";
 
   const host = typeof target === "string" ? document.querySelector<HTMLElement>(target) : target;
   if (!host) throw new Error(`mountLibreWallet: target not found: ${String(target)}`);
@@ -166,6 +190,7 @@ export function mountLibreWallet(target: HTMLElement | string, opts: MountOption
     kv: localStorageKV(),
     requestApproval: (req) => element.requestApproval(req),
     isActive: () => embed.session.current().view === "running",
+    approvalMode: () => approvalMode,
   });
 
   // Drive sign-in: GIS popup normally; installed-PWA standalone mode blocks popups → full-page
@@ -281,17 +306,23 @@ export function mountLibreWallet(target: HTMLElement | string, opts: MountOption
       txListeners.add(cb);
       return () => txListeners.delete(cb);
     },
+    setApprovalMode(mode: ApprovalMode) {
+      if (!isApprovalMode(mode)) throw new TypeError(`setApprovalMode: expected "prompt" or "reject", got ${String(mode)}`);
+      approvalMode = mode;
+    },
+    getApprovalMode: () => approvalMode,
     async dispose() {
       window.removeEventListener("pagehide", onPageHide);
       document.removeEventListener("visibilitychange", onHidden);
       if (balanceTimer !== undefined) clearInterval(balanceTimer);
-      await embed.session.dispose();
+      const result = await embed.session.dispose();
       element.remove();
       // Leave no dead provider behind: a host that kept using window.webln after dispose would be
       // calling into a torn-down session. Only remove what we installed.
       if (installedWebln && (window as Window & { webln?: unknown }).webln === provider) {
         delete (window as Window & { webln?: unknown }).webln;
       }
+      return result;
     },
   };
 }

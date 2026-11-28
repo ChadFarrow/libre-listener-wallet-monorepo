@@ -199,7 +199,16 @@ export class LibreWalletElement extends HTMLElement {
         button("Retry", "secondary", () => this.hooks?.onRetry());
         break;
       case "stopped":
-        msg("Wallet disconnected from this site.");
+        if (state.save && !state.save.saved) {
+          // A failed final save must be visible: this site holds the newest wallet state, so
+          // clearing its data (or using the wallet elsewhere first) would lose it.
+          msg(
+            "Disconnected, but the latest wallet state did NOT reach Google Drive. Keep this site's data, and reconnect here to save it before you use the wallet anywhere else.",
+            "msg warn",
+          );
+        } else {
+          msg("Wallet disconnected from this site.");
+        }
         button("Connect Libre Wallet", "primary", () => this.hooks?.onConnect());
         break;
     }

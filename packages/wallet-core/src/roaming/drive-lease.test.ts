@@ -197,13 +197,13 @@ describe("RoamingLease handoff + release", () => {
     const store = new FakeStore();
     const lease = makeLease(store);
     await lease.acquire();
-    await lease.release({ localStateVersion: 7, flushedVersion: 7 });
+    expect(await lease.release({ localStateVersion: 7, flushedVersion: 7 })).toBe(true);
     expect(store.record?.phase).toBe("released");
     expect(store.record?.expiresAt).toBe(NOW);
 
     const store2 = new FakeStore();
     store2.record = foreignLive();
-    await makeLease(store2).release({ localStateVersion: 7, flushedVersion: 7 });
+    expect(await makeLease(store2).release({ localStateVersion: 7, flushedVersion: 7 })).toBe(false);
     expect(store2.record?.phase).toBe("live"); // untouched
   });
 
@@ -213,9 +213,18 @@ describe("RoamingLease handoff + release", () => {
     const store = new FakeStore();
     const lease = makeLease(store);
     await lease.acquire();
-    await lease.release({ localStateVersion: 51, flushedVersion: 42 }); // flush didn't land
+    expect(await lease.release({ localStateVersion: 51, flushedVersion: 42 })).toBe(false); // flush didn't land
     expect(store.record?.phase).toBe("live"); // honest: we have unflushed state
     expect(store.record?.heartbeatStateVersion).toBe(51); // and we say how far we really got
+  });
+
+  it("release resolves false (never throws) when Drive refuses the write", async () => {
+    const store = new FakeStore();
+    const lease = makeLease(store);
+    await lease.acquire();
+    store.failWrites = 1;
+    expect(await lease.release({ localStateVersion: 7, flushedVersion: 7 })).toBe(false);
+    expect(store.record?.phase).toBe("live");
   });
 });
 

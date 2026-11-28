@@ -774,7 +774,7 @@ export class LibreListenerWallet {
         ldkNetwork = Network.LDKNetwork_Bitcoin;
         break;
       case "testnet":
-        ldkNetwork = Network.LDKNetwork_Testnet;
+        ldkNetwork = Network.LDKNetwork_Testnet3; // "testnet" = testnet3 (0.1.12 renamed it and added Testnet4)
         break;
       case "regtest":
         ldkNetwork = Network.LDKNetwork_Regtest;

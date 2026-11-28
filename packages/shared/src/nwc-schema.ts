@@ -16,7 +16,7 @@ function intField(mustBePositive: boolean) {
     const n = typeof v === "number" ? v : (parseStrictInt(v) ?? NaN);
     if (!Number.isInteger(n) || (mustBePositive ? n <= 0 : n < 0)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: mustBePositive
           ? "must be a positive integer"
           : "must be a non-negative integer",

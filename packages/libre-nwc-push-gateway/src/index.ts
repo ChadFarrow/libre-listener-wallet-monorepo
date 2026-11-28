@@ -8,6 +8,14 @@ import {
   type GatewayAuthAction,
 } from "@libre/shared";
 
+// Workspace rule 17: every server-side HTTP request this gateway sends (the RGS upstream fetch and
+// the web-push delivery) names the app in ONE User-Agent instead of Node's default `node`, which
+// some hosts refuse. Kept in this file (not a separate module): the composite dts build only accepts
+// index.ts. tests/unit/user-agent.test.ts pins GATEWAY_VERSION to package.json so they cannot drift.
+export const GATEWAY_VERSION = "0.1.0";
+export const GATEWAY_USER_AGENT =
+  `LibreNWCPushGateway/${GATEWAY_VERSION} (+https://github.com/ChadFarrow/libre-listener-wallet-monorepo)`;
+
 // NIP-98-style push-auth. The wire contract (kind, tag names, freshness window) lives in
 // @libre/shared gateway-auth.ts — the SAME module the SDK's buildGatewayAuth signs against —
 // so the signer and this verifier cannot drift. Re-exported for the existing consumers/tests.
@@ -256,6 +264,7 @@ export class LibreNWCPushGateway {
   /** Fetch one upstream RGS snapshot, bounded in time and size. Throws RgsUpstreamError. */
   private async fetchRgsSnapshot(ts: string): Promise<Buffer> {
     const upstream = await fetch(`https://rapidsync.lightningdevkit.org/snapshot/${ts}`, {
+      headers: { "User-Agent": GATEWAY_USER_AGENT },
       signal: AbortSignal.timeout(RGS_FETCH_TIMEOUT_MS),
     });
     if (!upstream.ok) throw new RgsUpstreamError(upstream.status);
@@ -583,7 +592,9 @@ export class LibreNWCPushGateway {
       });
 
       try {
-        await webpush.sendNotification(pushSubscription, payload);
+        await webpush.sendNotification(pushSubscription, payload, {
+          headers: { "User-Agent": GATEWAY_USER_AGENT },
+        });
         console.log(`[Gateway] Successfully sent push notification for wallet ${walletPubkey} on relay ${relayUrl}`);
       } catch (err: any) {
         console.error(`[Gateway] Failed to send push notification:`, err.message || err);

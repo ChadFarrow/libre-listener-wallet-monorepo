@@ -1,3 +1,5 @@
+import { LSPS2_SERVER_USER_AGENT } from "./user-agent";
+
 export interface LndRestConfig {
   restUrl: string;
   macaroonHex: string;
@@ -18,7 +20,11 @@ export class LndRestClient {
   private async call(method: string, path: string, body?: object): Promise<any> {
     const res = await this.fetchImpl(`${this.restUrl}${path}`, {
       method,
-      headers: { "Grpc-Metadata-macaroon": this.macaroonHex, "Content-Type": "application/json" },
+      headers: {
+        "Grpc-Metadata-macaroon": this.macaroonHex,
+        "Content-Type": "application/json",
+        "User-Agent": LSPS2_SERVER_USER_AGENT,
+      },
       body: body ? JSON.stringify(body) : undefined,
     });
     if (!res.ok) throw new Error(`lnd REST ${res.status}: ${await res.text()}`);

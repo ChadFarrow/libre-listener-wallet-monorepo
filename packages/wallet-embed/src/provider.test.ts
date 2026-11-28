@@ -90,7 +90,7 @@ describe("createWeblnProvider", () => {
 
   it("a failed keysend refunds the cap charge (dispatch failure is definitive)", async () => {
     const keysend = vi
-      .fn<[], Promise<{ preimage: string }>>()
+      .fn<() => Promise<{ preimage: string }>>()
       .mockRejectedValueOnce(new Error("no route"))
       .mockResolvedValue({ preimage: "bb".repeat(32) });
     const { provider } = makeProvider({ rpc: { keysend: keysend as unknown as WalletRpc["keysend"] } });

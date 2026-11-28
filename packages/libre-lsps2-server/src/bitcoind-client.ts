@@ -1,3 +1,5 @@
+import { LSPS2_SERVER_USER_AGENT } from "./user-agent";
+
 export interface BitcoindConfig {
   rpcUrl: string;
   user: string;
@@ -20,7 +22,11 @@ export class BitcoindClient {
     const auth = Buffer.from(`${this.cfg.user}:${this.cfg.pass}`).toString("base64");
     const res = await this.fetchImpl(this.cfg.rpcUrl, {
       method: "POST",
-      headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Basic ${auth}`,
+        "Content-Type": "application/json",
+        "User-Agent": LSPS2_SERVER_USER_AGENT,
+      },
       body: JSON.stringify({ jsonrpc: "1.0", id: "lsps2", method, params }),
     });
     if (!res.ok) throw new Error(`bitcoind HTTP ${res.status}: ${await res.text()}`);

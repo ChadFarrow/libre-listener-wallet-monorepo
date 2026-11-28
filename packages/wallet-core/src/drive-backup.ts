@@ -14,6 +14,12 @@ const GIS_SRC = "https://accounts.google.com/gsi/client";
 // sessionStorage nonce for the redirect flow's CSRF `state` — survives the round-trip to Google in
 // the same tab. A soft check: if it's lost, the token (bound to our client + redirect_uri) still works.
 const OAUTH_STATE_KEY = "libre_drive_oauth_state";
+// A second copy of the redirect state, with its creation time, in localStorage. sessionStorage is
+// per browsing context; if the OAuth return lands in a NEW context of the same origin, this copy
+// still proves the flow started here. Single use (both copies are cleared on any return) and
+// short-lived (OAUTH_STATE_MAX_AGE_MS).
+const OAUTH_STATE_LOCAL_KEY = "libre_drive_oauth_state_local";
+export const OAUTH_STATE_MAX_AGE_MS = 15 * 60 * 1000;
 // Persisted account email — the durable "cloud backup is set up" signal the onboarding gate reads
 // (via drive-integration's rememberedEmail/driveConfigured). Owned here so EVERY connect path
 // persists it; drive-integration imports this constant rather than re-declaring the string.
@@ -205,14 +211,51 @@ function randomState(): string {
 
 // Begin the full-page OAuth redirect. Navigates AWAY to Google; the token returns in the URL
 // fragment on the way back (consumed by completeDriveRedirect on boot). Does not return meaningfully.
-export function beginDriveRedirect(clientId: string, hint?: string): void {
-  if (!clientId) throw new Error("Missing Google Client ID");
+// Mint the OAuth `state` for one redirect and store it (sessionStorage + a timestamped localStorage
+// copy). completeDriveRedirect accepts a returned token ONLY when its `state` matches one of these.
+// Exported so a test (or a host that builds its own auth URL) can start a flow without navigating.
+export function prepareDriveOAuthState(now: number = Date.now()): string {
   const state = randomState();
   try {
     sessionStorage.setItem(OAUTH_STATE_KEY, state);
   } catch {
-    /* private mode / storage disabled — CSRF check degrades to best-effort; token still valid */
+    /* storage disabled — the localStorage copy below may still work */
   }
+  try {
+    localStorage.setItem(OAUTH_STATE_LOCAL_KEY, JSON.stringify({ state, at: now }));
+  } catch {
+    /* storage disabled — with neither copy stored, the return is refused (fail closed) */
+  }
+  return state;
+}
+
+// Read AND clear every stored state (single use), dropping a localStorage copy older than the max age.
+function takeExpectedOAuthStates(now: number): string[] {
+  const out: string[] = [];
+  try {
+    const s = sessionStorage.getItem(OAUTH_STATE_KEY);
+    sessionStorage.removeItem(OAUTH_STATE_KEY);
+    if (s) out.push(s);
+  } catch {
+    /* best-effort */
+  }
+  try {
+    const raw = localStorage.getItem(OAUTH_STATE_LOCAL_KEY);
+    localStorage.removeItem(OAUTH_STATE_LOCAL_KEY);
+    if (raw) {
+      const v = JSON.parse(raw) as { state?: unknown; at?: unknown };
+      const fresh = typeof v.at === "number" && now - v.at >= 0 && now - v.at <= OAUTH_STATE_MAX_AGE_MS;
+      if (typeof v.state === "string" && v.state && fresh) out.push(v.state);
+    }
+  } catch {
+    /* unparseable copy — ignore it */
+  }
+  return out;
+}
+
+export function beginDriveRedirect(clientId: string, hint?: string): void {
+  if (!clientId) throw new Error("Missing Google Client ID");
+  const state = prepareDriveOAuthState();
   const url = buildDriveAuthUrl({
     clientId,
     redirectUri: driveRedirectUri(),
@@ -226,21 +269,19 @@ export function beginDriveRedirect(clientId: string, hint?: string): void {
 // Consume an OAuth redirect return from the URL fragment (called once on boot). Stores the token if
 // present and the CSRF state matches; kicks off a best-effort email learn. Returns what happened so
 // the caller can strip the fragment and surface an error. No-op (ok:false, no error) on a normal load.
-export function completeDriveRedirect(hash: string): { ok: boolean; error?: string } {
+export function completeDriveRedirect(hash: string, now: number = Date.now()): { ok: boolean; error?: string } {
   const parsed = parseDriveOAuthFragment(hash);
   if (!parsed) return { ok: false };
-  let expected: string | null = null;
-  try {
-    expected = sessionStorage.getItem(OAUTH_STATE_KEY);
-    sessionStorage.removeItem(OAUTH_STATE_KEY);
-  } catch {
-    /* best-effort */
-  }
+  const expected = takeExpectedOAuthStates(now);
   if (parsed.error) return { ok: false, error: parsed.error };
   if (!parsed.accessToken) return { ok: false };
-  // CSRF: only reject on a definite mismatch (both sides present). A missing stored state (lost
-  // across the redirect) still accepts — the implicit token is bound to our client + redirect_uri.
-  if (expected && parsed.state && parsed.state !== expected) return { ok: false, error: "state_mismatch" };
+  // Login-CSRF guard: accept a token ONLY when this origin started the flow and the returned
+  // `state` matches what it stored. Anyone can mint a valid token for OUR client id on THEIR Google
+  // account, and a crafted link (`https://<this origin>/#access_token=<theirs>`) would otherwise
+  // connect the victim's wallet to the attacker's Drive: backups would go there, and the attacker
+  // would control the backup + lease files the roaming handoff trusts. A missing stored state or a
+  // missing returned state is a refusal, not a pass.
+  if (!parsed.state || !expected.includes(parsed.state)) return { ok: false, error: "state_mismatch" };
   accessToken = parsed.accessToken;
   markDriveConfigured();
   fetchAccountEmail(parsed.accessToken)

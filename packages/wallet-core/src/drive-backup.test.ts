@@ -4,6 +4,9 @@ import {
   networkFromBackupFilename,
   pickRestoreNetwork,
   completeDriveRedirect,
+  prepareDriveOAuthState,
+  OAUTH_STATE_MAX_AGE_MS,
+  isConnected,
   getConnectedEmail,
   isDriveConfiguredPersisted,
   readAppDataFile,
@@ -84,7 +87,7 @@ describe("completeDriveRedirect — remembers the Drive account across an app cl
   it("persists the learned account email to the onboarding-gate key", async () => {
     globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ email: "chad@example.com" }) })) as any;
 
-    const r = completeDriveRedirect("#access_token=ya29.tok&token_type=Bearer&expires_in=3599");
+    const r = completeDriveRedirect(`#access_token=ya29.tok&token_type=Bearer&expires_in=3599&state=${prepareDriveOAuthState()}`);
     expect(r.ok).toBe(true);
 
     // The email is fetched fire-and-forget; once it lands it must be on disk (survives a reload)
@@ -100,7 +103,7 @@ describe("completeDriveRedirect — remembers the Drive account across an app cl
     globalThis.fetch = vi.fn(async () => ({ ok: false, json: async () => ({}) })) as any;
 
     expect(isDriveConfiguredPersisted()).toBe(false);
-    const r = completeDriveRedirect("#access_token=ya29.tok2&token_type=Bearer&expires_in=3599");
+    const r = completeDriveRedirect(`#access_token=ya29.tok2&token_type=Bearer&expires_in=3599&state=${prepareDriveOAuthState()}`);
     expect(r.ok).toBe(true);
     // Set the instant the token lands (synchronous), not awaiting the fetch.
     expect(isDriveConfiguredPersisted()).toBe(true);
@@ -108,10 +111,88 @@ describe("completeDriveRedirect — remembers the Drive account across an app cl
 
   it("keeps the gate satisfied even when the email lookup never yields a hint", async () => {
     globalThis.fetch = vi.fn(async () => ({ ok: false, json: async () => ({}) })) as any;
-    completeDriveRedirect("#access_token=ya29.tok3&token_type=Bearer");
+    completeDriveRedirect(`#access_token=ya29.tok3&token_type=Bearer&state=${prepareDriveOAuthState()}`);
     await new Promise((res) => setTimeout(res, 0)); // let the fire-and-forget email lookup settle
     expect(localStorage.getItem(DRIVE_HINT_KEY)).toBeNull(); // no hint learned…
     expect(isDriveConfiguredPersisted()).toBe(true); // …but Drive is still remembered as configured
+  });
+});
+
+// Login CSRF: anyone can mint a valid Google token for OUR client id on THEIR account. A crafted
+// link to this origin with that token in the fragment must NOT connect the victim's wallet to the
+// attacker's Drive. Only a return whose `state` this origin stored itself may hand over a token.
+describe("completeDriveRedirect — refuses a token this origin did not ask for", () => {
+  const realFetch = globalThis.fetch;
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    disconnectDrive();
+    globalThis.fetch = vi.fn(async () => ({ ok: false, json: async () => ({}) })) as any;
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    vi.restoreAllMocks();
+  });
+
+  const tokenOnly = "#access_token=ya29.attacker&token_type=Bearer&expires_in=3599";
+
+  it("refuses a token when no flow was started here (no stored state)", () => {
+    const r = completeDriveRedirect(`${tokenOnly}&state=guess`);
+    expect(r).toEqual({ ok: false, error: "state_mismatch" });
+    expect(isConnected()).toBe(false);
+    expect(isDriveConfiguredPersisted()).toBe(false);
+  });
+
+  it("refuses a token whose fragment carries no state, even while a flow is pending", () => {
+    prepareDriveOAuthState();
+    const r = completeDriveRedirect(tokenOnly);
+    expect(r).toEqual({ ok: false, error: "state_mismatch" });
+    expect(isConnected()).toBe(false);
+  });
+
+  it("refuses a token whose state does not match", () => {
+    prepareDriveOAuthState();
+    expect(completeDriveRedirect(`${tokenOnly}&state=not-ours`).ok).toBe(false);
+    expect(isConnected()).toBe(false);
+  });
+
+  it("accepts the matching state, and only once (single use)", () => {
+    const state = prepareDriveOAuthState();
+    expect(completeDriveRedirect(`${tokenOnly}&state=${state}`)).toEqual({ ok: true });
+    expect(isConnected()).toBe(true);
+    disconnectDrive();
+    expect(completeDriveRedirect(`${tokenOnly}&state=${state}`)).toEqual({ ok: false, error: "state_mismatch" });
+    expect(isConnected()).toBe(false);
+  });
+
+  it("accepts the localStorage copy when the return lands in a new browsing context", () => {
+    const t0 = 1_000_000;
+    const state = prepareDriveOAuthState(t0);
+    sessionStorage.clear(); // a new browsing context of the same origin has no sessionStorage
+    expect(completeDriveRedirect(`${tokenOnly}&state=${state}`, t0 + 60_000).ok).toBe(true);
+  });
+
+  it("refuses an expired localStorage copy", () => {
+    const t0 = 1_000_000;
+    const state = prepareDriveOAuthState(t0);
+    sessionStorage.clear();
+    const r = completeDriveRedirect(`${tokenOnly}&state=${state}`, t0 + OAUTH_STATE_MAX_AGE_MS + 1);
+    expect(r).toEqual({ ok: false, error: "state_mismatch" });
+    expect(isConnected()).toBe(false);
+  });
+
+  it("still reports a Google error return, and clears the pending state", () => {
+    const state = prepareDriveOAuthState();
+    expect(completeDriveRedirect(`#error=access_denied&state=${state}`)).toEqual({ ok: false, error: "access_denied" });
+    expect(completeDriveRedirect(`${tokenOnly}&state=${state}`).ok).toBe(false);
+  });
+
+  it("leaves a normal page load alone", () => {
+    const state = prepareDriveOAuthState();
+    expect(completeDriveRedirect("")).toEqual({ ok: false });
+    expect(completeDriveRedirect("#demo")).toEqual({ ok: false });
+    // The pending flow is untouched by a non-OAuth load.
+    expect(completeDriveRedirect(`${tokenOnly}&state=${state}`).ok).toBe(true);
   });
 });
 
@@ -136,7 +217,7 @@ describe("writeAppDataFileSyncKeepalive", () => {
       }
       return { ok: true, text: async () => "{}", json: async () => ({ email: "chad@example.com" }) };
     }) as any;
-    completeDriveRedirect("#access_token=ya29.sync-tok&token_type=Bearer&expires_in=3599");
+    completeDriveRedirect(`#access_token=ya29.sync-tok&token_type=Bearer&expires_in=3599&state=${prepareDriveOAuthState()}`);
     await readAppDataFile("libre-wallet-lease-mainnet.json"); // resolves + caches the id
   }
 

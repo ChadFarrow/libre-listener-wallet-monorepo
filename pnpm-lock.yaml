@@ -47,8 +47,8 @@ importers:
         specifier: ^2.4.0
         version: 2.4.0
       lightningdevkit:
-        specifier: ^0.1.0
-        version: 0.1.0
+        specifier: 0.1.1-2.0
+        version: 0.1.1-2.0
       qrcode:
         specifier: ^1.5.4
         version: 1.5.4
@@ -127,8 +127,8 @@ importers:
         specifier: ^2.4.0
         version: 2.4.0
       lightningdevkit:
-        specifier: ^0.1.0
-        version: 0.1.0
+        specifier: 0.1.1-2.0
+        version: 0.1.1-2.0
       nostr-tools:
         specifier: 2.25.1
         version: 2.25.1(typescript@5.9.3)
@@ -2336,8 +2336,8 @@ packages:
     resolution: {integrity: sha512-+bT2uH4E5LGE7h/n3evcS/sQlJXCpIp6ym8OWJ5eV6+67Dsql/LaaT7qJBAt2rzfoa/5QBGBhxDix1dMt2kQKQ==}
     engines: {node: '>= 0.8.0'}
 
-  lightningdevkit@0.1.0:
-    resolution: {integrity: sha512-x9T6aGFOYCFoZzmgSltOLlOQ81rU5EexVhM0EP75S2Gk89nsjOdeQUWridKo+GguBM89jF7GY1aAUCOQa0YWjg==}
+  lightningdevkit@0.1.1-2.0:
+    resolution: {integrity: sha512-w9ex82z8ie4DtW3ojgr565Ooi5E81PVAcwFdq46Z30LEWl/omrVEHtT2z0SyhXVH8JCJp1eLpXW1ftIYAtSJWw==}
 
   lilconfig@3.1.5:
     resolution: {integrity: sha512-aRAOI9Ia43ygL4o1EOmC/sc/0OFxrm7qcQngiIyWaqVnSnz932ybJ07zyCcgMNGSDP8Yxaf88Xj1zHEXmvQ4SA==}
@@ -5068,7 +5068,7 @@ snapshots:
       prelude-ls: 1.2.1
       type-check: 0.4.0
 
-  lightningdevkit@0.1.0: {}
+  lightningdevkit@0.1.1-2.0: {}
 
   lilconfig@3.1.5: {}
 
